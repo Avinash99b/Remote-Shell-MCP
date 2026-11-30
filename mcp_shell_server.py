@@ -65,6 +65,7 @@ import argparse
 import asyncio
 import base64
 import codecs
+import difflib
 import hashlib
 import json
 import logging
@@ -1495,6 +1496,131 @@ class ShellService:
             "overwritten": existed,
         }
 
+    # Single-call find-and-replace edit of an existing UTF-8 text file. The write
+    # is atomic (temp file + fsync + os.replace), so an interrupted or failed edit
+    # never leaves a half-written file behind.
+    async def edit_file(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+        expected_sha256: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        target = self._resolve_path(path)
+        return await asyncio.to_thread(
+            self._edit_file_text,
+            target,
+            old_string,
+            new_string,
+            replace_all,
+            expected_sha256,
+            dry_run,
+        )
+
+    @staticmethod
+    def _edit_file_text(
+        target: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool,
+        expected_sha256: str | None,
+        dry_run: bool,
+    ) -> dict[str, Any]:
+        if not isinstance(old_string, str) or not isinstance(new_string, str):
+            raise ValueError("old_string and new_string must be strings")
+        if old_string == "":
+            raise ValueError("old_string must be a non-empty string")
+        if old_string == new_string:
+            raise ValueError("old_string and new_string are identical; nothing to do")
+        if not os.path.isfile(target):
+            raise FileNotFoundError(f"no such file: {target}")
+
+        with open(target, "rb") as fh:
+            raw = fh.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(
+                f"{target} is not valid UTF-8 text; use upload_file/download_file for binary files"
+            ) from e
+
+        old_sha = hashlib.sha256(raw).hexdigest()
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or expected_sha256.strip().lower() != old_sha:
+                raise ValueError(
+                    f"sha256 mismatch: file is {old_sha}, expected {expected_sha256!r}; "
+                    "re-read the file and retry"
+                )
+
+        occurrences = text.count(old_string)
+        if occurrences == 0:
+            raise ValueError("old_string was not found in the file")
+        if occurrences > 1 and not replace_all:
+            raise ValueError(
+                f"old_string occurs {occurrences} times; include more surrounding context to "
+                "make it unique, or pass replace_all=true to replace every occurrence"
+            )
+
+        if replace_all:
+            updated = text.replace(old_string, new_string)
+            replacements = occurrences
+        else:
+            updated = text.replace(old_string, new_string, 1)
+            replacements = 1
+
+        if dry_run:
+            diff = "".join(
+                difflib.unified_diff(
+                    text.splitlines(keepends=True),
+                    updated.splitlines(keepends=True),
+                    fromfile=target,
+                    tofile=target,
+                )
+            )
+            req_log.info("EDIT_FILE   | path=%s | dry-run | replacements=%d", target, replacements)
+            return {
+                "path": target,
+                "dry_run": True,
+                "replacements": replacements,
+                "diff": diff,
+                "sha256": old_sha,
+            }
+
+        encoded = updated.encode("utf-8")
+        # An in-place edit must not silently change the file's permission bits.
+        try:
+            mode = os.stat(target).st_mode & 0o7777
+        except OSError:
+            mode = None
+        tmp = f"{target}.part-edit"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if mode is not None:
+                os.chmod(tmp, mode)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+        new_sha = hashlib.sha256(encoded).hexdigest()
+        req_log.info(
+            "EDIT_FILE   | path=%s | replacements=%d | bytes=%d", target, replacements, len(encoded)
+        )
+        return {
+            "path": target,
+            "dry_run": False,
+            "replacements": replacements,
+            "bytes": len(encoded),
+            "old_sha256": old_sha,
+            "sha256": new_sha,
+        }
+
+
     # Chunked upload: begin -> upload_chunk (repeat) -> finish. Any size.
     async def begin_upload(self, path: str, overwrite: bool = False, executable: bool = False) -> dict[str, Any]:
         target = self._resolve_path(path)
@@ -2069,6 +2195,28 @@ Args:
 Returns:
     {"path", "bytes", "sha256", "overwritten"}.
 """
+
+edit_file_doc = """
+Edit an existing UTF-8 text file by replacing an exact string with another, in a
+single atomic write. Good for targeted edits without re-uploading the whole file.
+
+Args:
+    path: File to edit. Relative paths resolve against the server's working directory.
+    old_string: Exact text to find. It must occur exactly once unless replace_all=true.
+    new_string: Replacement text. May be empty to delete the matched text.
+    replace_all: Replace every occurrence instead of requiring a unique match
+        (default false).
+    expected_sha256: Optional sha256 of the file's *current* contents. When given,
+        the edit is refused unless it matches (a guard against editing a file that
+        changed since it was read). Use file_sha256 to obtain it.
+    dry_run: When true, compute the edit and return a unified diff without writing
+        anything (default false).
+
+Returns:
+    {"path", "dry_run", "replacements", "bytes", "sha256", "old_sha256"}.
+    A dry run instead returns {"path", "dry_run": true, "replacements", "diff", "sha256"}.
+"""
+
 
 begin_upload_doc = """
 Start a chunked upload. Returns an upload_id to use with upload_chunk and finish_upload.
@@ -2669,6 +2817,7 @@ def build_server(service: ShellService) -> FastMCP:
     server.add_tool(service.get_diagnostics, description=get_diagnostics_doc)
     server.add_tool(service.upload_file, description=upload_file_doc)
     server.add_tool(service.write_file, description=write_file_doc)
+    server.add_tool(service.edit_file, description=edit_file_doc)
     server.add_tool(service.download_file, description=download_file_doc)
     server.add_tool(service.begin_upload, description=begin_upload_doc)
     server.add_tool(service.upload_chunk, description=upload_chunk_doc)
@@ -2925,6 +3074,24 @@ async def get_diagnostics() -> dict[str, Any]:
 
 async def write_file(path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
     return await SERVICE.write_file(path, content, overwrite=overwrite)
+
+
+async def edit_file(
+    path: str,
+    old_string: str,
+    new_string: str,
+    replace_all: bool = False,
+    expected_sha256: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    return await SERVICE.edit_file(
+        path,
+        old_string,
+        new_string,
+        replace_all=replace_all,
+        expected_sha256=expected_sha256,
+        dry_run=dry_run,
+    )
 
 
 if __name__ == "__main__":
