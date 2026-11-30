@@ -1621,6 +1621,53 @@ class ShellService:
         }
 
 
+    # Single-call append of a UTF-8 text string to the END of a file. Unlike
+    # write_file/edit_file this never rewrites the existing bytes: the new content
+    # is written with O_APPEND and fsync'd, so appending to a large file is cheap
+    # and a successful call is durable. The file is created when missing unless
+    # create=false.
+    async def append_file(
+        self,
+        path: str,
+        content: str,
+        create: bool = True,
+    ) -> dict[str, Any]:
+        target = self._resolve_path(path)
+        return await asyncio.to_thread(self._append_file_text, target, content, create)
+
+    @staticmethod
+    def _append_file_text(target: str, content: str, create: bool) -> dict[str, Any]:
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        if os.path.isdir(target):
+            raise IsADirectoryError(f"{target} is a directory")
+        existed = os.path.isfile(target)
+        if not existed and not create:
+            raise FileNotFoundError(f"no such file: {target}; pass create=true to create it")
+        os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+        encoded = content.encode("utf-8")
+        # O_APPEND keeps the write at the current end of file, so it neither
+        # truncates nor depends on the file's prior size.
+        with open(target, "ab") as fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        size = os.path.getsize(target)
+        req_log.info(
+            "APPEND_FILE | path=%s | appended=%d | size=%d | created=%s",
+            target,
+            len(encoded),
+            size,
+            not existed,
+        )
+        return {
+            "path": target,
+            "bytes_appended": len(encoded),
+            "bytes": size,
+            "created": not existed,
+        }
+
+
     # Chunked upload: begin -> upload_chunk (repeat) -> finish. Any size.
     async def begin_upload(self, path: str, overwrite: bool = False, executable: bool = False) -> dict[str, Any]:
         target = self._resolve_path(path)
@@ -2215,6 +2262,24 @@ Args:
 Returns:
     {"path", "dry_run", "replacements", "bytes", "sha256", "old_sha256"}.
     A dry run instead returns {"path", "dry_run": true, "replacements", "diff", "sha256"}.
+"""
+
+
+append_file_doc = """
+Append a plain-text string to the end of a file in a single call. Use this
+instead of write_file when you want to add to an existing file (a log, a data
+file) without re-uploading or rewriting its existing contents.
+
+Args:
+    path: Destination path. Relative paths resolve against the server's working directory.
+    content: The text to append, as a UTF-8 string. May be empty.
+    create: Create the file (and any missing parent directories) when it does not
+        exist yet (default true). With create=false a missing file is an error.
+
+Returns:
+    {"path", "bytes_appended", "bytes", "created"} where bytes is the file's new
+    total size and created reports whether the file was created by this call.
+    Use file_sha256 if you need a digest of the resulting file.
 """
 
 
@@ -2818,6 +2883,7 @@ def build_server(service: ShellService) -> FastMCP:
     server.add_tool(service.upload_file, description=upload_file_doc)
     server.add_tool(service.write_file, description=write_file_doc)
     server.add_tool(service.edit_file, description=edit_file_doc)
+    server.add_tool(service.append_file, description=append_file_doc)
     server.add_tool(service.download_file, description=download_file_doc)
     server.add_tool(service.begin_upload, description=begin_upload_doc)
     server.add_tool(service.upload_chunk, description=upload_chunk_doc)
@@ -3092,6 +3158,10 @@ async def edit_file(
         expected_sha256=expected_sha256,
         dry_run=dry_run,
     )
+
+
+async def append_file(path: str, content: str, create: bool = True) -> dict[str, Any]:
+    return await SERVICE.append_file(path, content, create=create)
 
 
 if __name__ == "__main__":
