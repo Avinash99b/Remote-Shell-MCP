@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+# build.sh artifacts
+.build-venv/
+.build/
+dist/
+*.spec

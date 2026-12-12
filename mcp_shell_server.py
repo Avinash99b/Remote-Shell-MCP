@@ -30,6 +30,27 @@ ASYNC EXECUTION MODEL:
   how long a command runs, and jobs survive MCP client disconnects / session
   teardown.
 
+EXECUTION ORDER (race-condition control):
+  Agents often issue several shell tool calls in one batch, and those calls may
+  reach the server concurrently (or even out of order). The ``exec_order``
+  parameter orders them:
+
+    * ``-1`` (default) runs the command immediately, in parallel with everything
+      else — the historical behavior.
+    * ``1`` starts as soon as it is registered; ``2`` starts only after order
+      ``1`` finishes; ``N`` waits for every registered order below ``N``.
+
+  Ordering is process-wide (one chain for the whole server) and best-effort:
+  a follower waits for a lower order that has not arrived yet only for
+  ``sequence_register_timeout`` seconds, then proceeds so a mistyped/missing
+  predecessor can never hang a call forever. A queued job is visible to
+  ``get_job`` / ``terminate_job`` with status ``queued``; if ``wait_seconds``
+  expires before it starts, the call returns that queued snapshot plus a
+  ``job_id``. The chain resets automatically once all of its jobs finish, so a
+  later turn can reuse ``exec_order=1`` for a fresh batch. Sequencing protects
+  ordering, not correctness: a follower still runs after a predecessor that
+  fails or times out.
+
 Requires:
     pip install "mcp[cli]"
 
@@ -41,6 +62,18 @@ Run:
     python mcp_shell_server.py --allowed-host shell-mcp-proxy.example.com   # behind a proxy/tunnel
     python mcp_shell_server.py --log-level info        # log every tool call (default: warning)
     python mcp_shell_server.py --log-file /tmp/shell-mcp.log   # write logs to a file instead of stderr
+
+Standalone binary:
+    ./build.sh                                       # -> dist/mcp-shell-server (self-contained)
+    ./build.sh --musl                                # -> dist/mcp-shell-server-static (fully static)
+    ./build.sh --all                                 # build both
+    ./dist/mcp-shell-server --host 0.0.0.0 --port 8765 --token mysecret
+    The native binary bundles the Python interpreter and every dependency (mcp,
+    starlette, uvicorn, anyio, httpx, pydantic, ...), so it runs on a compatible
+    x86_64 Linux host with no Python, packages or source tree installed. The
+    --musl target (built on Alpine via Docker) additionally produces a fully
+    static statically-linked binary that runs on musl and glibc systems alike.
+    Both keep the same CLI and endpoints.
 
 Logging note: when the process is launched with a stderr pipe that nobody drains
 (for example a notebook doing subprocess.Popen(..., stderr=PIPE)), routine
@@ -340,7 +373,12 @@ GIT_TIMEOUT_SECONDS = 300.0
 # unavailable (non-asyncio backends). Only a fallback.
 _POLL_INTERVAL_SECONDS = 0.02
 
+# Default wait for a lower exec_order that has not registered yet. Bounds the
+# "order=2 arrived before order=1" case so a missing predecessor cannot hang.
+DEFAULT_SEQUENCE_REGISTER_TIMEOUT = 5.0
+
 # Status strings for a job.
+STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
@@ -375,6 +413,10 @@ class Config:
     # After the top-level shell exits, allow its pipes this long to drain before
     # force-abandoning any orphaned grandchildren that still hold them open.
     orphan_drain_grace: float = 1.0
+    # How long an ordered command waits for a lower exec_order that has not been
+    # registered yet (e.g. order=2 arriving before order=1). Bounds the wait so a
+    # missing predecessor can never hang a call forever.
+    sequence_register_timeout: float = DEFAULT_SEQUENCE_REGISTER_TIMEOUT
     # Background retention-reaper interval.
     cleanup_interval_seconds: float = 60.0
     cwd: str = field(default_factory=os.getcwd)
@@ -428,6 +470,15 @@ def parse_args() -> Config:
         help="Seconds a completed job remains queryable before cleanup (default: 900)",
     )
     p.add_argument("--max-jobs", type=int, default=256, help="Maximum completed jobs retained (default: 256)")
+    p.add_argument(
+        "--sequence-register-timeout",
+        type=float,
+        default=DEFAULT_SEQUENCE_REGISTER_TIMEOUT,
+        help=(
+            "Seconds an ordered command (exec_order >= 1) waits for a lower exec_order that "
+            f"has not registered yet before proceeding (default: {DEFAULT_SEQUENCE_REGISTER_TIMEOUT:g})."
+        ),
+    )
     p.add_argument("--cwd", default=os.getcwd(), help="Working directory for executed commands")
     p.add_argument(
         "--upload-dir",
@@ -505,6 +556,7 @@ def parse_args() -> Config:
         max_runtime_seconds=_positive_float(a.max_runtime, 0.0),
         job_retention_seconds=_positive_float(a.job_retention, 900.0),
         max_jobs=a.max_jobs,
+        sequence_register_timeout=_positive_float(a.sequence_register_timeout, DEFAULT_SEQUENCE_REGISTER_TIMEOUT),
         cwd=a.cwd,
         allowed_hosts=tuple(a.allowed_host),
         upload_dir=a.upload_dir,
@@ -536,24 +588,41 @@ class Job:
     _READ_CHUNK = 65536
     _SELECT_TIMEOUT = 0.2
 
-    def __init__(self, job_id: str, command: str, max_runtime: float, max_output_chars: int, drain_grace: float) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        command: str,
+        max_runtime: float,
+        max_output_chars: int,
+        drain_grace: float,
+        exec_order: int = -1,
+    ) -> None:
         self.job_id = job_id
         self.command = command
         self.max_runtime = max_runtime
         self.max_output_chars = max_output_chars
         self.drain_grace = max(0.0, drain_grace)
+        self.exec_order = exec_order
 
         self.lock = threading.RLock()
         self.done = threading.Event()
         self._stop_reads = threading.Event()
-        self.status = STATUS_RUNNING
+        # A job is constructed "queued"; an immediate (parallel) job flips to
+        # running inside start(), and an ordered job stays queued until the
+        # sequencer releases it.
+        self.status = STATUS_QUEUED
         self.exit_code: int | None = None
         self.error: str | None = None
         self.pid: int | None = None
 
-        self.started_at: float = time.monotonic()
-        self.started_wall: float = time.time()
+        self.created_at: float = time.monotonic()
+        self.created_wall: float = time.time()
+        # Set when the subprocess actually launches, so queued time is excluded
+        # from duration_seconds.
+        self.started_at: float | None = None
+        self.started_wall: float | None = None
         self.ended_at: float | None = None
+        self._started = False
 
         # Output is decoded incrementally so truncation never splits a UTF-8
         # character; ``_kept`` counts characters, ``_total`` counts bytes read.
@@ -579,7 +648,20 @@ class Job:
 
     # -- lifecycle -----------------------------------------------------------
     def start(self, cwd: str) -> None:
-        """Launch the subprocess and its I/O/wait threads. Never raises."""
+        """Launch the subprocess and its I/O/wait threads. Never raises.
+
+        An ordered job is constructed ``queued`` and only reaches this method
+        once the sequencer releases it. If it was terminated while queued (or
+        already started), this is a no-op.
+        """
+        with self.lock:
+            if self.done.is_set() or self._started:
+                return
+            self._started = True
+            self.status = STATUS_RUNNING
+            self.started_at = time.monotonic()
+            self.started_wall = time.time()
+
         try:
             self.process = subprocess.Popen(
                 self.command,
@@ -630,7 +712,10 @@ class Job:
                     self._timer.cancel()
                     self._timer = None
 
-        req_log.info("JOB START   | id=%s | pid=%s | command=%s", self.job_id, self.pid, _clip(self.command))
+        req_log.info(
+            "JOB START   | id=%s | pid=%s | exec_order=%s | command=%s",
+            self.job_id, self.pid, self.exec_order, _clip(self.command),
+        )
 
     def _pump(self, stream, is_stdout: bool) -> None:
         """Drain one pipe. Keeps a bounded character prefix but reads to EOF.
@@ -794,13 +879,24 @@ class Job:
 
         The process is signalled immediately but the status stays ``running``
         until it is actually reaped, so callers never observe a "terminated"
-        job that is still alive. Await ``done`` (or use ``terminate_job``) to
-        observe the terminal state.
+        job that is still alive. A job that is still ``queued`` has no process
+        yet, so it is finalized immediately and the sequencer will not launch
+        it. Await ``done`` (or use ``terminate_job``) to observe the terminal
+        state.
         """
         with self.lock:
             if self.done.is_set() or self._terminate_requested:
                 return
             self._terminate_requested = True
+            if not self._started:
+                # Nothing to signal: finalize the queued job in place.
+                self.error = "[process terminated by request]"
+                self._reaped = True
+                self._readers_left = 0
+                self._stop_reads.set()
+                log.warning("JOB TERMINATE | id=%s | pid=%s | (queued)", self.job_id, self.pid)
+                self._maybe_finalize_locked()
+                return
         log.warning("JOB TERMINATE | id=%s | pid=%s", self.job_id, self.pid)
         self._kill()
 
@@ -860,13 +956,19 @@ class Job:
             stderr = "".join(self._stderr_parts)
             stdout_truncated = self._stdout_total > self._stdout_kept
             stderr_truncated = self._stderr_total > self._stderr_kept
-            ended = self.ended_at if self.ended_at is not None else time.monotonic()
-            duration = round(ended - self.started_at, 3)
+            now = time.monotonic()
+            ended = self.ended_at if self.ended_at is not None else now
+            # Queued jobs have no runtime yet; duration measures execution only.
+            duration = round(ended - self.started_at, 3) if self.started_at is not None else 0.0
+            launched = self.started_at if self.started_at is not None else now
+            queued_seconds = round(max(0.0, launched - self.created_at), 3)
             status = self.status
             exit_code = self.exit_code
             error = self.error
             pid = self.pid
             started_wall = self.started_wall
+            created_wall = self.created_wall
+            exec_order = self.exec_order
 
         if stdout_truncated:
             stdout += "\n...[stdout truncated]"
@@ -880,6 +982,7 @@ class Job:
             "command": self.command,
             "status": status,
             "running": status == STATUS_RUNNING,
+            "queued": status == STATUS_QUEUED,
             "completed": status in _TERMINAL_STATUSES,
             "success": status == STATUS_COMPLETED,
             "exit_code": exit_code,
@@ -889,22 +992,29 @@ class Job:
             "stdout_truncated": stdout_truncated,
             "stderr_truncated": stderr_truncated,
             "duration_seconds": duration,
+            "queued_seconds": queued_seconds,
+            "exec_order": exec_order,
             "pid": pid,
             "started_at": started_wall,
+            "enqueued_at": created_wall,
             "timed_out": status == STATUS_TIMEOUT,
         }
 
     def summary(self) -> dict[str, Any]:
         with self.lock:
-            ended = self.ended_at if self.ended_at is not None else time.monotonic()
+            now = time.monotonic()
+            ended = self.ended_at if self.ended_at is not None else now
+            duration = round(ended - self.started_at, 3) if self.started_at is not None else 0.0
             return {
                 "job_id": self.job_id,
                 "command": self.command,
                 "status": self.status,
                 "running": self.status == STATUS_RUNNING,
+                "queued": self.status == STATUS_QUEUED,
                 "exit_code": self.exit_code,
+                "exec_order": self.exec_order,
                 "pid": self.pid,
-                "duration_seconds": round(ended - self.started_at, 3),
+                "duration_seconds": duration,
             }
 
     def ended_age(self) -> float:
@@ -914,20 +1024,183 @@ class Job:
             return time.monotonic() - self.ended_at
 
 
+@dataclass
+class _SequencedJob:
+    """One queued entry in the process-wide execution-order chain."""
+
+    order: int
+    job: Job
+    start: Callable[[], None]
+    arrived_at: float = field(default_factory=time.monotonic)
+    released: bool = False
+
+
+class JobSequencer:
+    """Process-wide chain that enforces ``exec_order`` across tool calls.
+
+    Semantics (see the module docstring): ``order <= 0`` jobs are never
+    submitted here. A positive job is released once every *registered* lower
+    order has finished. A lower order that has not registered at all is waited
+    for at most ``register_timeout`` seconds, so an out-of-order arrival (2
+    before 1) still orders correctly but a missing/mistyped predecessor cannot
+    hang the call forever. Equal orders do not gate each other, so duplicates
+    run in parallel. The chain resets once every job in it is terminal, which
+    lets a later turn start a fresh batch at order 1.
+    """
+
+    def __init__(self, register_timeout: float = DEFAULT_SEQUENCE_REGISTER_TIMEOUT) -> None:
+        self._lock = threading.RLock()
+        self._entries: list[_SequencedJob] = []
+        self._register_timeout = max(0.0, register_timeout)
+        self._wake_timer: threading.Timer | None = None
+        self._closed = False
+
+    # -- public --------------------------------------------------------------
+    def submit(self, order: int, job: Job, start: Callable[[], None]) -> None:
+        """Register an ordered job and try to advance the chain."""
+        with self._lock:
+            if self._closed:
+                # Server is shutting down; never start new work.
+                job.terminate()
+                return
+            self._entries.append(_SequencedJob(order=order, job=job, start=start))
+            self._pump_locked()
+
+    def close(self) -> None:
+        """Drop all state and cancel any pending wake timer (shutdown)."""
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+            if self._wake_timer is not None:
+                self._wake_timer.cancel()
+                self._wake_timer = None
+
+    # -- internals -----------------------------------------------------------
+    def _pump_locked(self) -> None:
+        if self._closed:
+            return
+        for entry in list(self._entries):
+            if entry.released or entry.job.done.is_set():
+                continue
+            if self._can_start_locked(entry):
+                entry.released = True
+                self._launch(entry)
+        self._maybe_reset_locked()
+        self._schedule_wake_locked()
+
+    def _can_start_locked(self, entry: _SequencedJob) -> bool:
+        lower = [e for e in self._entries if e is not entry and e.order < entry.order]
+        if any(not e.job.done.is_set() for e in lower):
+            return False
+        # ``lower`` holds distinct orders in [1, order). They cover every slot
+        # below ``order`` iff there are exactly order-1 of them.
+        if len({e.order for e in lower}) < entry.order - 1:
+            return (time.monotonic() - entry.arrived_at) >= self._register_timeout
+        return True
+
+    def _registration_deadline_locked(self, entry: _SequencedJob) -> float | None:
+        """Return when a missing-predecessor wait expires, or None if not waiting."""
+        lower = [e for e in self._entries if e is not entry and e.order < entry.order]
+        if any(not e.job.done.is_set() for e in lower):
+            return None  # blocked on a live job; its completion will wake us
+        if len({e.order for e in lower}) >= entry.order - 1:
+            return None  # no gap
+        return entry.arrived_at + self._register_timeout
+
+    def _launch(self, entry: _SequencedJob) -> None:
+        try:
+            entry.start()
+        except Exception as e:  # noqa: BLE001 - launch failure must not kill the chain
+            log.exception("Failed to launch sequenced job %s: %s", entry.job.job_id, e)
+        # Completion of this job (or an immediate launch failure) advances the
+        # chain. Job.start never raises, so the watcher always has a job to wait on.
+        threading.Thread(
+            target=self._watch,
+            args=(entry.job,),
+            daemon=True,
+            name=f"seq-{entry.job.job_id[:8]}",
+        ).start()
+
+    def _watch(self, job: Job) -> None:
+        job.done.wait()
+        self._wake()
+
+    def _wake(self) -> None:
+        with self._lock:
+            self._wake_timer = None
+            if self._closed:
+                return
+            self._pump_locked()
+
+    def _maybe_reset_locked(self) -> None:
+        if not self._entries:
+            return
+        if all(e.job.done.is_set() for e in self._entries):
+            self._entries.clear()
+            if self._wake_timer is not None:
+                self._wake_timer.cancel()
+                self._wake_timer = None
+
+    def _schedule_wake_locked(self) -> None:
+        if self._wake_timer is not None:
+            self._wake_timer.cancel()
+            self._wake_timer = None
+        if self._closed:
+            return
+        deadlines = [
+            d for e in self._entries
+            if not e.released and not e.job.done.is_set()
+            for d in (self._registration_deadline_locked(e),)
+            if d is not None
+        ]
+        if not deadlines:
+            return
+        delay = max(0.0, min(deadlines) - time.monotonic())
+        timer = threading.Timer(delay if delay > 0 else 0.0001, self._wake)
+        timer.daemon = True
+        self._wake_timer = timer
+        timer.start()
+
+
 class JobManager:
     """Registry of active and completed jobs, shared across MCP sessions."""
 
-    def __init__(self) -> None:
+    def __init__(self, sequence_register_timeout: float = DEFAULT_SEQUENCE_REGISTER_TIMEOUT) -> None:
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
         self._lock = threading.RLock()
+        self._sequencer = JobSequencer(sequence_register_timeout)
 
     # -- creation ------------------------------------------------------------
-    def start(self, cfg: Config, command: str, max_runtime: float) -> Job:
+    def start(
+        self,
+        cfg: Config,
+        command: str,
+        max_runtime: float,
+        exec_order: int = -1,
+    ) -> Job:
         job_id = uuid.uuid4().hex
-        job = Job(job_id, command, max_runtime, cfg.max_output_chars, cfg.orphan_drain_grace)
-        # Launch first, then publish: nothing can terminate a job before it is
-        # visible, and a job is never visible before it has a pid.
+        job = Job(
+            job_id,
+            command,
+            max_runtime,
+            cfg.max_output_chars,
+            cfg.orphan_drain_grace,
+            exec_order=exec_order,
+        )
+        if exec_order > 0:
+            # Publish first so a queued job is discoverable (get_job /
+            # terminate_job) and cannot be lost while it waits its turn.
+            with self._lock:
+                self._reap_locked(cfg)
+                self._jobs[job_id] = job
+                self._order.append(job_id)
+                self._enforce_capacity_locked(cfg)
+            self._sequencer.submit(exec_order, job, lambda: job.start(cfg.cwd))
+            return job
+
+        # Parallel (historical) path: launch first, then publish so a job is
+        # never visible before it has a pid.
         try:
             job.start(cfg.cwd)
         except Exception as e:  # noqa: BLE001 - defensive; Job.start already guards
@@ -1001,7 +1274,7 @@ class JobManager:
             return removed
 
     def shutdown(self, wait_seconds: float = 3.0) -> None:
-        """Terminate every running job and give it a bounded time to die."""
+        """Terminate every running/queued job and give it a bounded time to die."""
         with self._lock:
             jobs = [j for j in self._jobs.values() if j.running]
         for job in jobs:
@@ -1009,6 +1282,7 @@ class JobManager:
         deadline = time.monotonic() + max(0.0, wait_seconds)
         for job in jobs:
             job.wait_done(max(0.0, deadline - time.monotonic()))
+        self._sequencer.close()
         log.info("JobManager shutdown: terminated %d running job(s)", len(jobs))
 
 
@@ -1035,6 +1309,38 @@ def _resolve_max_runtime(cfg: Config, timeout_seconds: float | None) -> float:
     else:
         value = _positive_float(timeout_seconds, 0.0)
     return value if value and value > 0 else 0.0
+
+
+MAX_EXEC_ORDER = 100_000
+
+
+def _resolve_exec_order(value: Any) -> int:
+    """Normalize ``exec_order``: a value ``<= 0`` means parallel; ``> 0`` is a slot.
+
+    ``-1`` (the default) means "run immediately, no ordering". Positive integers
+    identify a slot in the process-wide sequence: 1 runs first, 2 waits for 1,
+    and so on. Non-integral, non-numeric or boolean values are rejected.
+    """
+    if value is None:
+        return -1
+    if isinstance(value, bool):
+        raise ValueError("exec_order must be an integer (use -1 for parallel), not a boolean")
+    if isinstance(value, int):
+        order = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"exec_order must be an integer, got {value!r}")
+        order = int(value)
+    elif isinstance(value, str):
+        try:
+            order = int(value.strip())
+        except ValueError:
+            raise ValueError(f"exec_order must be an integer, got {value!r}") from None
+    else:
+        raise ValueError(f"exec_order must be an integer, got {type(value).__name__}")
+    if order > MAX_EXEC_ORDER:
+        raise ValueError(f"exec_order must be <= {MAX_EXEC_ORDER}, got {order}")
+    return order
 
 
 async def _await_job(job: Job, wait_seconds: float) -> bool:
@@ -1223,7 +1529,11 @@ class ShellService:
 
     def __init__(self, cfg: Config, manager: JobManager | None = None) -> None:
         self.cfg = cfg
-        self.manager = manager if manager is not None else JobManager()
+        self.manager = (
+            manager
+            if manager is not None
+            else JobManager(sequence_register_timeout=cfg.sequence_register_timeout)
+        )
         self._start_time = time.monotonic()
         self._stop_cleanup = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -1260,26 +1570,28 @@ class ShellService:
         command: str,
         timeout_seconds: float | None = None,
         wait_seconds: float | None = None,
+        exec_order: int = -1,
     ) -> dict[str, Any]:
         self.validate_command(command)
+        order = _resolve_exec_order(exec_order)
         wait = _resolve_wait_seconds(self.cfg, wait_seconds)
         max_runtime = _resolve_max_runtime(self.cfg, timeout_seconds)
 
         req_log.info(
-            "EXEC REQUEST | cwd=%s | wait=%ss | max_runtime=%ss | command=%s",
-            self.cfg.cwd, wait, max_runtime or "unlimited", _clip(command),
+            "EXEC REQUEST | cwd=%s | wait=%ss | max_runtime=%ss | exec_order=%s | command=%s",
+            self.cfg.cwd, wait, max_runtime or "unlimited", order, _clip(command),
         )
 
-        job = self.manager.start(self.cfg, command, max_runtime)
+        job = self.manager.start(self.cfg, command, max_runtime, exec_order=order)
         finished = await _await_job(job, wait)
         result = job.snapshot()
         if not finished:
-            result["note"] = self._running_note(job)
+            result["note"] = self._wait_note(job)
 
         req_log.info(
-            "EXEC RESULT  | id=%s | status=%s | exit_code=%s | duration=%ss | stdout_len=%d | stderr_len=%d",
-            job.job_id, result["status"], result["exit_code"], result["duration_seconds"],
-            len(result["stdout"]), len(result["stderr"]),
+            "EXEC RESULT  | id=%s | status=%s | exit_code=%s | exec_order=%s | duration=%ss | stdout_len=%d | stderr_len=%d",
+            job.job_id, result["status"], result["exit_code"], result["exec_order"],
+            result["duration_seconds"], len(result["stdout"]), len(result["stderr"]),
         )
         return result
 
@@ -2152,6 +2464,17 @@ class ShellService:
             f"terminate_job(job_id={job.job_id!r})."
         )
 
+    @staticmethod
+    def _wait_note(job: Job) -> str:
+        if job.status == STATUS_QUEUED:
+            return (
+                f"Command is queued (exec_order={job.exec_order}) and has not started yet; "
+                f"it runs after earlier exec_order jobs finish. Poll with "
+                f"get_job(job_id={job.job_id!r}) and terminate with "
+                f"terminate_job(job_id={job.job_id!r})."
+            )
+        return ShellService._running_note(job)
+
 
 # Human-readable descriptions attached to the bound tool methods.
 run_shell_command_doc = """
@@ -2161,16 +2484,26 @@ The command is always launched asynchronously and can never block the server.
 If it finishes within the wait window the response looks synchronous; otherwise
 a ``job_id`` is returned so the caller can poll ``get_job`` / terminate it.
 
+Use ``exec_order`` when you are issuing several calls that must not race each
+other: order 1 runs first, order 2 only after order 1 finishes, order 3 after
+orders 1 and 2, and so on. Equal orders run in parallel; leave it at -1 for
+ordinary parallel execution.
+
 Args:
     command: The full shell command to run (e.g. "ls -la /tmp").
     timeout_seconds: Optional hard execution limit; the process is killed when
         exceeded. Omit for no limit (long commands keep running in background).
     wait_seconds: Optional seconds to wait for completion before returning a
         background job handle. Capped at 60s.
+    exec_order: Execution order for race-free batching. -1 (default) runs
+        immediately in parallel; 1 runs first; N > 1 starts only after every
+        registered order below N finishes. A queued order that has not started
+        within wait_seconds is returned with status "queued" and a job_id.
 
 Returns:
     A dict including: command, exit_code, stdout, stderr, truncated,
-    duration_seconds, status, job_id, running, completed, timed_out.
+    duration_seconds, status, job_id, running, queued, completed, timed_out,
+    exec_order.
 """
 
 get_job_doc = """
@@ -2862,7 +3195,9 @@ def build_server(service: ShellService) -> FastMCP:
         instructions=(
             "Executes shell commands as non-blocking background jobs. "
             "run_shell_command returns quickly for short commands and a job_id for "
-            "long-running ones; use get_job / list_jobs / terminate_job to manage jobs."
+            "long-running ones; use get_job / list_jobs / terminate_job to manage jobs. "
+            "Set exec_order (1, 2, 3, ...) when issuing a batch of calls that must run "
+            "in sequence instead of racing; -1 (default) runs in parallel."
         ),
         host=service.cfg.host,
         port=service.cfg.port,
@@ -3112,9 +3447,19 @@ SERVICE = create_service(CFG)
 mcp = build_server(SERVICE)
 
 
-async def run_shell_command(command: str, timeout_seconds: float | None = None, wait_seconds: float | None = None) -> dict[str, Any]:
+async def run_shell_command(
+    command: str,
+    timeout_seconds: float | None = None,
+    wait_seconds: float | None = None,
+    exec_order: int = -1,
+) -> dict[str, Any]:
     """Backward-compatible wrapper around ``mcp_shell_server.SERVICE``."""
-    return await SERVICE.run_shell_command(command, timeout_seconds=timeout_seconds, wait_seconds=wait_seconds)
+    return await SERVICE.run_shell_command(
+        command,
+        timeout_seconds=timeout_seconds,
+        wait_seconds=wait_seconds,
+        exec_order=exec_order,
+    )
 
 
 async def get_job(job_id: str, wait_seconds: float = 0.0) -> dict[str, Any]:
